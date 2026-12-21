@@ -1,372 +1,1127 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SnipAI — Single-file desktop Screen-Snip AI assistant.
+
+Requirements
+------------
+    pip install PyQt6 pynput
+
+Run
+---
+    python snipai.py
+
+Trigger
+-------
+    Double-tap SHIFT  (works globally, even when the app is not focused).
+
+Optional env vars
+-----------------
+    GEMINI_API_KEY   your Google Gemini API key
+    GEMINI_MODEL     default: gemini-2.5-flash
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
 import time
-import threading
-import keyboard
-import tkinter as tk
-from tkinter import scrolledtext
-from PIL import ImageGrab, ImageTk
-from google import genai
+import urllib.error
+import urllib.request
+from pathlib import Path
 
-client = genai.Client()
-MODEL_NAME = "gemini-3.5-flash-lite"
+from PyQt6.QtCore import (
+    QByteArray, QBuffer, QEasingCurve, QIODevice, QObject, QParallelAnimationGroup,
+    QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QThread, QTimer,
+    Qt, pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QAction, QBrush, QColor, QConicalGradient, QCursor, QFont, QFontMetrics,
+    QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
+from PyQt6.QtWidgets import (
+    QApplication, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
+    QPushButton, QSizeGrip, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget,
+)
 
-last_shift_time = 0
-active_window = None
+# --------------------------------------------------------------------------- #
+#  Configuration
+# --------------------------------------------------------------------------- #
+
+CONFIG_PATH = Path.home() / ".snipai" / "config.json"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_PROMPT = (
+    "You are a concise visual assistant. Look at this screenshot and:\n"
+    "1. In one short sentence, say what it shows.\n"
+    "2. List up to five key details, values or pieces of text worth noting.\n"
+    "Be brief — no preamble, no markdown headers."
+)
+
+ACCENT_A = "#00E5FF"
+ACCENT_B = "#7C5CFF"
+ACCENT_C = "#FF3D9A"
+ACCENT_D = "#FFC24B"
 
 
-def draw_rounded_rect(canvas, x1, y1, x2, y2, r=18, **kwargs):
-    points = [
-        x1 + r, y1,
-        x2 - r, y1,
-        x2, y1,
-        x2, y1 + r,
-        x2, y2 - r,
-        x2, y2,
-        x2 - r, y2,
-        x1 + r, y2,
-        x1, y2,
-        x1, y2 - r,
-        x1, y1 + r,
-        x1, y1,
-    ]
-    return canvas.create_polygon(points, smooth=True, **kwargs)
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
-def open_chat_window(screenshot):
-    global active_window
-    if active_window is not None:
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print("[SnipAI] could not save config:", exc)
+
+
+def get_api_key() -> str:
+    return os.environ.get("GEMINI_API_KEY") or load_config().get("api_key", "")
+
+
+def get_model() -> str:
+    return os.environ.get("GEMINI_MODEL") or load_config().get("model", DEFAULT_MODEL)
+
+
+# --------------------------------------------------------------------------- #
+#  Helpers
+# --------------------------------------------------------------------------- #
+
+def pixmap_to_png_b64(pix: QPixmap, max_side: int = 1600) -> str:
+    if pix.isNull():
+        return ""
+    if max(pix.width(), pix.height()) > max_side:
+        pix = pix.scaled(
+            max_side, max_side,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pix.save(buf, "PNG")
+    buf.close()
+    return base64.b64encode(bytes(ba)).decode("ascii")
+
+
+def grab_virtual_desktop() -> tuple[QPixmap, QRect]:
+    screens = QApplication.screens()
+    if not screens:
+        return QPixmap(), QRect()
+
+    virtual = QRect()
+    for s in screens:
+        virtual = virtual.united(s.geometry())
+
+    dpr = max((s.devicePixelRatio() for s in screens), default=1.0)
+    dpr = max(1.0, dpr)
+
+    w = max(1, int(round(virtual.width() * dpr)))
+    h = max(1, int(round(virtual.height() * dpr)))
+
+    canvas = QPixmap(w, h)
+    canvas.fill(QColor(0, 0, 0))
+
+    painter = QPainter(canvas)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    for s in screens:
+        shot = s.grabWindow(0)
+        if shot.isNull():
+            continue
+        g = s.geometry()
+        target = QRect(
+            int(round((g.x() - virtual.x()) * dpr)),
+            int(round((g.y() - virtual.y()) * dpr)),
+            int(round(g.width() * dpr)),
+            int(round(g.height() * dpr)),
+        )
+        source = QRect(0, 0, shot.width(), shot.height())
+        painter.drawPixmap(target, shot, source)
+    painter.end()
+
+    return canvas, virtual
+
+
+# --------------------------------------------------------------------------- #
+#  Global Double-Shift hotkey
+# --------------------------------------------------------------------------- #
+
+class HotkeyListener(QThread):
+    triggered = pyqtSignal()
+    WINDOW = 0.45
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._last = 0.0
+        self._armed = False
+        self._pressed: set = set()
+        self._listener = None
+
+    def run(self) -> None:
         try:
-            active_window.destroy()
+            from pynput import keyboard as kb
+        except Exception as exc:
+            print("[SnipAI] pynput not available — Double-Shift disabled.", exc)
+            print("[SnipAI] Use tray double-click to snip instead.")
+            return
+
+        shift_keys = {kb.Key.shift, kb.Key.shift_l, kb.Key.shift_r}
+
+        def on_press(key):
+            if key in shift_keys:
+                if key in self._pressed:
+                    return
+                self._pressed.add(key)
+                now = time.monotonic()
+                if self._armed and (now - self._last) <= self.WINDOW:
+                    self._armed = False
+                    self._last = 0.0
+                    self.triggered.emit()
+                else:
+                    self._armed = True
+                    self._last = now
+            else:
+                self._armed = False
+
+        def on_release(key):
+            if key in shift_keys:
+                self._pressed.discard(key)
+
+        try:
+            self._listener = kb.Listener(on_press=on_press, on_release=on_release)
+            self._listener.daemon = True
+            self._listener.start()
+            self._listener.join()
+        except Exception as exc:
+            print("[SnipAI] hotkey listener stopped:", exc)
+
+    def stop(self) -> None:
+        try:
+            if self._listener is not None:
+                self._listener.stop()
         except Exception:
             pass
 
-    win = tk.Tk()
-    active_window = win
-    win.title("Gemini Snip")
 
-    # Compact Landscape size (bottom-right / near center-right)
-    win_w, win_h = 520, 290
-    sw = win.winfo_screenwidth()
-    sh = win.winfo_screenheight()
-    pos_x = max(20, sw - win_w - 32)
-    pos_y = max(40, sh - win_h - 72)
-    win.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-    win.attributes("-topmost", True)
-    win.overrideredirect(True)  # Borderless for curved edges
+# --------------------------------------------------------------------------- #
+#  Snip overlay
+# --------------------------------------------------------------------------- #
 
-    # Transparent outer background for rounded corners (Windows)
-    TRANSPARENT_COLOR = "#010101"
-    win.configure(bg=TRANSPARENT_COLOR)
-    try:
-        win.wm_attributes("-transparentcolor", TRANSPARENT_COLOR)
-    except Exception:
-        pass
+class SnipOverlay(QWidget):
+    snip_completed = pyqtSignal(QPixmap)
+    cancelled = pyqtSignal()
 
-    # Main rounded card canvas
-    bg_canvas = tk.Canvas(
-        win, width=win_w, height=win_h,
-        bg=TRANSPARENT_COLOR, highlightthickness=0
-    )
-    bg_canvas.pack(fill=tk.BOTH, expand=True)
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    # Outer Gemini-style subtle glow border + inner dark card
-    draw_rounded_rect(bg_canvas, 1, 1, win_w - 1, win_h - 1, r=20, fill="#6e7bf2", outline="")
-    draw_rounded_rect(bg_canvas, 3, 3, win_w - 3, win_h - 3, r=18, fill="#13161f", outline="")
+        self._bg: QPixmap | None = None
+        self._virtual = QRect()
+        self._start = QPoint()
+        self._end = QPoint()
+        self._dragging = False
+        self._angle = 0.0
 
-    # Container inside rounded card
-    card = tk.Frame(bg_canvas, bg="#13161f")
-    bg_canvas.create_window(win_w // 2, win_h // 2, window=card, width=win_w - 18, height=win_h - 16)
+        self._anim = QTimer(self)
+        self._anim.setInterval(16)
+        self._anim.timeout.connect(self._tick)
 
-    is_pinned = True
-    last_reply = {"text": ""}
-    chat_session = client.chats.create(model=MODEL_NAME)
-    first_message = True
+    def begin(self) -> None:
+        self._bg, self._virtual = grab_virtual_desktop()
+        self._start = self._end = QPoint()
+        self._dragging = False
+        self._angle = 0.0
 
-    # ---------- DRAG WINDOW SUPPORT ----------
-    drag_data = {"x": 0, "y": 0}
+        self.setGeometry(self._virtual)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self._anim.start()
+        self.update()
 
-    def start_drag(event):
-        drag_data["x"] = event.x
-        drag_data["y"] = event.y
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.grabKeyboard()
 
-    def do_drag(event):
-        x = win.winfo_x() + (event.x - drag_data["x"])
-        y = win.winfo_y() + (event.y - drag_data["y"])
-        win.geometry(f"+{x}+{y}")
+    def hideEvent(self, event) -> None:
+        self.releaseKeyboard()
+        super().hideEvent(event)
 
-    # ---------- 1. COMPACT HEADER ----------
-    header = tk.Frame(card, bg="#13161f", pady=2)
-    header.pack(fill=tk.X, side=tk.TOP)
-    header.bind("<ButtonPress-1>", start_drag)
-    header.bind("<B1-Motion>", do_drag)
+    def _tick(self) -> None:
+        self._angle = (self._angle + 1.8) % 360.0
+        self.update()
 
-    title_lbl = tk.Label(
-        header, text="✦ Gemini", bg="#13161f", fg="#a8c7fa",
-        font=("Segoe UI", 10, "bold")
-    )
-    title_lbl.pack(side=tk.LEFT, padx=(4, 8))
-    title_lbl.bind("<ButtonPress-1>", start_drag)
-    title_lbl.bind("<B1-Motion>", do_drag)
+    def _selection(self) -> QRect:
+        return QRect(self._start, self._end).normalized().intersected(self.rect())
 
-    # Small inline thumbnail preview in header (saves vertical height!)
-    thumb = screenshot.copy()
-    thumb.thumbnail((72, 28))
-    tk_thumb = ImageTk.PhotoImage(thumb)
-    thumb_lbl = tk.Label(header, image=tk_thumb, bg="#222634", padx=2, pady=2)
-    thumb_lbl.image = tk_thumb
-    thumb_lbl.pack(side=tk.LEFT)
+    def _crop(self, rect: QRect) -> QPixmap:
+        if self._bg is None or self._virtual.isEmpty():
+            return QPixmap()
+        sx = self._bg.width() / max(1, self._virtual.width())
+        sy = self._bg.height() / max(1, self._virtual.height())
+        source = QRect(
+            int(rect.x() * sx),
+            int(rect.y() * sy),
+            max(1, int(rect.width() * sx)),
+            max(1, int(rect.height() * sy)),
+        ).intersected(QRect(0, 0, self._bg.width(), self._bg.height()))
+        return self._bg.copy(source)
 
-    # Right header controls
-    def close_win():
-        win.destroy()
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start = event.position().toPoint()
+            self._end = self._start
+            self._dragging = True
+            self.update()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.cancel()
 
-    def new_snip():
-        win.destroy()
-        threading.Thread(target=open_snip_overlay, daemon=True).start()
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            self._end = event.position().toPoint()
+            self.update()
 
-    def toggle_pin():
-        nonlocal is_pinned
-        is_pinned = not is_pinned
-        win.attributes("-topmost", is_pinned)
-        pin_btn.config(fg="#a8c7fa" if is_pinned else "#6e7681")
-
-    tk.Button(
-        header, text="✕", command=close_win,
-        bg="#13161f", fg="#8b949e", activebackground="#2b3145",
-        activeforeground="white", relief=tk.FLAT,
-        font=("Segoe UI", 9, "bold"), padx=6, cursor="hand2"
-    ).pack(side=tk.RIGHT)
-
-    def copy_last_reply():
-        if not last_reply["text"]:
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton or not self._dragging:
             return
-        win.clipboard_clear()
-        win.clipboard_append(last_reply["text"])
-        copy_btn.config(text="Copied", fg="#3fb950")
-        win.after(1200, lambda: copy_btn.config(text="Copy", fg="#c9d1d9"))
+        self._dragging = False
+        self._end = event.position().toPoint()
+        rect = self._selection()
+        if rect.width() < 6 or rect.height() < 6:
+            self.cancel()
+            return
+        self._anim.stop()
+        pix = self._crop(rect)
+        self._bg = None
+        self.hide()
+        self.snip_completed.emit(pix)
 
-    copy_btn = tk.Button(
-        header, text="Copy", command=copy_last_reply,
-        bg="#1f2433", fg="#c9d1d9", activebackground="#2b3145",
-        relief=tk.FLAT, font=("Segoe UI", 8), padx=7, pady=1, cursor="hand2"
-    )
-    copy_btn.pack(side=tk.RIGHT, padx=(0, 4))
-
-    tk.Button(
-        header, text="New", command=new_snip,
-        bg="#1f2433", fg="#c9d1d9", activebackground="#2b3145",
-        relief=tk.FLAT, font=("Segoe UI", 8), padx=7, pady=1, cursor="hand2"
-    ).pack(side=tk.RIGHT, padx=(0, 4))
-
-    pin_btn = tk.Button(
-        header, text="Pin", command=toggle_pin,
-        bg="#1f2433", fg="#a8c7fa", activebackground="#2b3145",
-        relief=tk.FLAT, font=("Segoe UI", 8), padx=6, pady=1, cursor="hand2"
-    )
-    pin_btn.pack(side=tk.RIGHT, padx=(0, 4))
-
-    # ---------- 2. BOTTOM GEMINI-STYLE PILL INPUT BAR ----------
-    input_outer = tk.Frame(card, bg="#13161f", pady=4)
-    input_outer.pack(fill=tk.X, side=tk.BOTTOM)
-
-    pill_canvas = tk.Canvas(input_outer, height=40, bg="#13161f", highlightthickness=0)
-    pill_canvas.pack(fill=tk.X)
-
-    def draw_pill(event=None):
-        pill_canvas.delete("bg_pill")
-        w = pill_canvas.winfo_width() or (win_w - 20)
-        draw_rounded_rect(pill_canvas, 1, 2, w - 1, 38, r=18, fill="#1e2230", outline="#333a4f", width=1, tags="bg_pill")
-        pill_canvas.tag_lower("bg_pill")
-
-    pill_canvas.bind("<Configure>", draw_pill)
-
-    entry = tk.Entry(
-        pill_canvas, bg="#1e2230", fg="#e6edf3",
-        insertbackground="#a8c7fa", font=("Segoe UI", 10),
-        relief=tk.FLAT, borderwidth=0
-    )
-    entry.focus()
-
-    # ---------- 3. QUICK CHIPS (Slim inline row above input) ----------
-    chips_frame = tk.Frame(card, bg="#13161f")
-    chips_frame.pack(fill=tk.X, side=tk.BOTTOM, pady=(2, 2))
-
-    status_lbl = tk.Label(
-        chips_frame, text="Ready", bg="#13161f", fg="#6e7681",
-        font=("Segoe UI", 8)
-    )
-    status_lbl.pack(side=tk.RIGHT, padx=(0, 4))
-
-    # ---------- 4. CHAT AREA (Default laptop font: Segoe UI) ----------
-    chat_area = scrolledtext.ScrolledText(
-        card, wrap=tk.WORD, bg="#181b26", fg="#e6edf3",
-        font=("Segoe UI", 10), state=tk.DISABLED,
-        padx=10, pady=6, relief=tk.FLAT, borderwidth=0
-    )
-    chat_area.pack(fill=tk.BOTH, expand=True, pady=(4, 2))
-
-    chat_area.tag_config("user_tag", foreground="#79c0ff", font=("Segoe UI", 9, "bold"))
-    chat_area.tag_config("gemini_tag", foreground="#d2a8ff", font=("Segoe UI", 9, "bold"))
-    chat_area.tag_config("sys_tag", foreground="#8b949e", font=("Segoe UI", 9))
-    chat_area.tag_config("err_tag", foreground="#ff7b72", font=("Segoe UI", 9, "bold"))
-
-    def append_message(role, text):
-        chat_area.config(state=tk.NORMAL)
-        if role == "You":
-            chat_area.insert(tk.END, "You: ", "user_tag")
-            chat_area.insert(tk.END, f"{text}\n\n")
-        elif role == "Gemini":
-            chat_area.insert(tk.END, "✦ Gemini: ", "gemini_tag")
-            chat_area.insert(tk.END, f"{text}\n\n")
-        elif role == "Error":
-            chat_area.insert(tk.END, "Error: ", "err_tag")
-            chat_area.insert(tk.END, f"{text}\n\n")
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.cancel()
         else:
-            chat_area.insert(tk.END, f"{text}\n", "sys_tag")
-        chat_area.see(tk.END)
-        chat_area.config(state=tk.DISABLED)
+            super().keyPressEvent(event)
 
-    append_message("System", "Ask anything about this screen...")
+    def cancel(self) -> None:
+        self._anim.stop()
+        self._dragging = False
+        self._bg = None
+        self.hide()
+        self.cancelled.emit()
 
-    # ---------- SEND LOGIC ----------
-    def send_prompt(prompt_text):
-        nonlocal first_message
-        prompt = prompt_text.strip()
-        if not prompt:
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        if self._bg is not None:
+            painter.drawPixmap(self.rect(), self._bg)
+        else:
+            painter.fillRect(self.rect(), QColor(14, 15, 20))
+
+        if not self._dragging:
+            painter.fillRect(self.rect(), QColor(6, 8, 12, 145))
+            self._paint_hint(painter)
+            painter.end()
             return
-        append_message("You", prompt)
-        status_lbl.config(text="Thinking...", fg="#a8c7fa")
-        send_btn.config(state=tk.DISABLED, bg="#3b4259")
 
-        def fetch():
-            nonlocal first_message
-            try:
-                if first_message:
-                    response = chat_session.send_message([screenshot, prompt])
-                    first_message = False
-                else:
-                    response = chat_session.send_message(prompt)
-                reply = response.text or ""
-                last_reply["text"] = reply
-                win.after(0, lambda: append_message("Gemini", reply))
-                win.after(0, lambda: status_lbl.config(text="Ready", fg="#6e7681"))
-            except Exception as e:
-                win.after(0, lambda: append_message("Error", str(e)))
-                win.after(0, lambda: status_lbl.config(text="Error", fg="#ff7b72"))
-            finally:
-                win.after(0, lambda: send_btn.config(state=tk.NORMAL, bg="#4285f4"))
+        selection = self._selection()
 
-        threading.Thread(target=fetch, daemon=True).start()
+        path = QPainterPath()
+        path.setFillRule(Qt.FillRule.OddEvenFill)
+        path.addRect(QRectF(self.rect()))
+        path.addRoundedRect(QRectF(selection), 5, 5)
+        painter.fillPath(path, QColor(6, 8, 12, 152))
 
-    def on_submit(event=None):
-        text = entry.get()
-        entry.delete(0, tk.END)
-        send_prompt(text)
+        if selection.width() > 2 and selection.height() > 2:
+            self._paint_guides(painter, selection)
+            self._paint_glow(painter, QRectF(selection))
 
-    # Gemini-style circular up-arrow send button inside pill
-    send_btn = tk.Button(
-        pill_canvas, text="↑", command=on_submit,
-        bg="#4285f4", fg="white", activebackground="#6e7bf2",
-        relief=tk.FLAT, font=("Segoe UI", 11, "bold"),
-        width=3, cursor="hand2", borderwidth=0
-    )
+        if selection.width() >= 20 and selection.height() >= 20:
+            self._paint_size_pill(painter, selection)
 
-    def place_pill_widgets(event=None):
-        w = pill_canvas.winfo_width() or (win_w - 20)
-        pill_canvas.delete("widgets")
-        pill_canvas.create_window(16, 20, anchor="w", window=entry, width=max(100, w - 70), height=24, tags="widgets")
-        pill_canvas.create_window(w - 22, 20, anchor="center", window=send_btn, width=28, height=26, tags="widgets")
+        painter.end()
 
-    pill_canvas.bind("<Configure>", lambda e: (draw_pill(e), place_pill_widgets(e)))
-    entry.bind("<Return>", on_submit)
+    def _paint_guides(self, painter: QPainter, sel: QRect) -> None:
+        pen = QPen(QColor(255, 255, 255, 38), 1, Qt.PenStyle.DashLine)
+        pen.setDashPattern([4, 6])
+        painter.setPen(pen)
+        painter.drawLine(sel.left(), 0, sel.left(), self.height())
+        painter.drawLine(sel.right(), 0, sel.right(), self.height())
+        painter.drawLine(0, sel.top(), self.width(), sel.top())
+        painter.drawLine(0, sel.bottom(), self.width(), sel.bottom())
 
-    # Quick action chips
-    for label, preset in [
-        ("Explain", "Short aur simple bhasha mein samjhao."),
-        ("Fix Error", "Error ka reason aur exact fix batao."),
-        ("OCR", "Is image ka saara text nikaal kar do."),
-        ("Translate", "Simple Hinglish/Hindi mein translate karo."),
-    ]:
-        tk.Button(
-            chips_frame, text=label,
-            command=lambda p=preset: send_prompt(p),
-            bg="#1c2030", fg="#c9d1d9", activebackground="#2b3145",
-            relief=tk.FLAT, font=("Segoe UI", 8),
-            padx=7, pady=1, cursor="hand2"
-        ).pack(side=tk.LEFT, padx=(0, 4))
+    def _paint_glow(self, painter: QPainter, rect: QRectF) -> None:
+        r = rect.adjusted(0.5, 0.5, -0.5, -0.5)
+        if r.width() <= 2 or r.height() <= 2:
+            return
 
-    win.bind("<Escape>", lambda e: win.destroy())
-    win.mainloop()
+        gradient = QConicalGradient(QPointF(r.center()), -self._angle)
+        gradient.setColorAt(0.00, QColor(ACCENT_A))
+        gradient.setColorAt(0.25, QColor(ACCENT_B))
+        gradient.setColorAt(0.50, QColor(ACCENT_C))
+        gradient.setColorAt(0.75, QColor(ACCENT_D))
+        gradient.setColorAt(1.00, QColor(ACCENT_A))
+        brush = QBrush(gradient)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for width, opacity in ((16, 0.05), (11, 0.08), (7, 0.14), (4, 0.26)):
+            pen = QPen(brush, width)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setOpacity(opacity)
+            painter.drawRoundedRect(r, 5, 5)
+
+        painter.setOpacity(1.0)
+        pen = QPen(brush, 2.2)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawRoundedRect(r, 5, 5)
+
+        inner = QPen(QColor(255, 255, 255, 70), 1)
+        painter.setPen(inner)
+        painter.drawRoundedRect(r.adjusted(2.2, 2.2, -2.2, -2.2), 4, 4)
+
+        painter.setPen(QPen(QColor(255, 255, 255, 220), 1.4))
+        painter.setBrush(QBrush(QColor(255, 255, 255, 235)))
+        for corner in (r.topLeft(), r.topRight(), r.bottomLeft(), r.bottomRight()):
+            painter.drawEllipse(corner, 3.2, 3.2)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _paint_size_pill(self, painter: QPainter, sel: QRect) -> None:
+        text = f"{sel.width()}  ×  {sel.height()}"
+        font = QFont(self.font())
+        font.setPointSize(9)
+        font.setBold(True)
+        metrics = QFontMetrics(font)
+
+        w = metrics.horizontalAdvance(text) + 22
+        h = metrics.height() + 10
+        x = sel.left()
+        y = sel.bottom() + 9
+        if y + h > self.height():
+            y = sel.top() - h - 9
+        if x + w > self.width():
+            x = self.width() - w - 6
+        if x < 4:
+            x = 4
+
+        pill = QRect(x, y, w, h)
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(pill), h / 2.0, h / 2.0)
+
+        painter.fillPath(path, QColor(10, 12, 18, 215))
+        painter.setPen(QPen(QColor(0, 229, 255, 150), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        painter.setPen(QColor(240, 244, 255))
+        painter.setFont(font)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _paint_hint(self, painter: QPainter) -> None:
+        text = "Drag to snip   ·   Esc to cancel"
+        font = QFont(self.font())
+        font.setPointSize(10)
+        metrics = QFontMetrics(font)
+
+        w = metrics.horizontalAdvance(text) + 44
+        h = 38
+        pill = QRect(0, 0, w, h)
+        pill.moveCenter(QPoint(self.width() // 2, 66))
+
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(pill), h / 2.0, h / 2.0)
+
+        painter.fillPath(path, QColor(12, 14, 20, 200))
+        painter.setPen(QPen(QColor(255, 255, 255, 42), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+
+        painter.setPen(QColor(228, 233, 245))
+        painter.setFont(font)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
 
 
-def open_snip_overlay():
-    root = tk.Tk()
-    root.attributes("-fullscreen", True)
-    root.attributes("-alpha", 0.25)
-    root.attributes("-topmost", True)
-    root.configure(bg="#090b12")
-    root.config(cursor="cross")
+# --------------------------------------------------------------------------- #
+#  Thumbnail widget
+# --------------------------------------------------------------------------- #
 
-    canvas = tk.Canvas(root, cursor="cross", bg="#090b12", highlightthickness=0)
-    canvas.pack(fill=tk.BOTH, expand=True)
+class Thumbnail(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(184, 140)
+        self._pix: QPixmap | None = None
 
-    sw = root.winfo_screenwidth()
-    canvas.create_text(
-        sw // 2, 32,
-        text="✦ Drag to select  •  Esc to cancel",
-        fill="#a8c7fa", font=("Segoe UI", 10, "bold")
-    )
+    def set_pixmap(self, pix: QPixmap) -> None:
+        self._pix = pix
+        self.update()
 
-    start_x = start_y = 0
-    rect_outer = rect_mid = rect_inner = None
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-    def on_mouse_down(event):
-        nonlocal start_x, start_y, rect_outer, rect_mid, rect_inner
-        start_x, start_y = event.x, event.y
-        rect_outer = canvas.create_rectangle(
-            start_x, start_y, start_x, start_y, outline="#4285f4", width=6
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 13, 13)
+
+        painter.fillPath(path, QColor(255, 255, 255, 10))
+
+        painter.save()
+        painter.setClipPath(path)
+        if self._pix is not None and not self._pix.isNull():
+            scaled = self._pix.scaled(
+                self.size() - QSize(12, 12),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawPixmap(
+                (self.width() - scaled.width()) // 2,
+                (self.height() - scaled.height()) // 2,
+                scaled,
+            )
+        else:
+            painter.setPen(QColor(120, 130, 152))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "no snip")
+        painter.restore()
+
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+
+
+# --------------------------------------------------------------------------- #
+#  Gemini worker
+# --------------------------------------------------------------------------- #
+
+class GeminiWorker(QThread):
+    ok = pyqtSignal(str)
+    err = pyqtSignal(str)
+
+    def __init__(self, api_key: str, model: str, prompt: str, image_b64: str) -> None:
+        super().__init__()
+        self._key = api_key
+        self._model = model
+        self._prompt = prompt
+        self._b64 = image_b64
+
+    def run(self) -> None:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:generateContent"
         )
-        rect_mid = canvas.create_rectangle(
-            start_x, start_y, start_x, start_y, outline="#9b72cb", width=3
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": self._prompt},
+                    {"inline_data": {"mime_type": "image/png", "data": self._b64}},
+                ],
+            }],
+            "generationConfig": {"temperature": 0.4, "maxOutputTokens": 900},
+        }
+
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": self._key,
+            },
+            method="POST",
         )
-        rect_inner = canvas.create_rectangle(
-            start_x, start_y, start_x, start_y, outline="#ff7eb6", width=1
+
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                data = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "ignore")[:400]
+            self.err.emit(f"Gemini API error {exc.code}\n{detail}")
+            return
+        except Exception as exc:
+            self.err.emit(f"Network error: {exc}")
+            return
+
+        text = self._extract(data)
+        if text:
+            self.ok.emit(text)
+        else:
+            self.err.emit("Gemini returned an empty response.")
+
+    @staticmethod
+    def _extract(data: dict) -> str:
+        try:
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return ""
+            parts = candidates[0].get("content", {}).get("parts", [])
+            return "".join(p.get("text", "") for p in parts).strip()
+        except Exception:
+            return ""
+
+
+# --------------------------------------------------------------------------- #
+#  Floating result window
+# --------------------------------------------------------------------------- #
+
+WINDOW_QSS = """
+* { font-family: "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif; }
+
+QLabel#title { color: #E7EAF3; font-size: 13px; font-weight: 700; }
+QLabel#dot   { color: #00E5FF; font-size: 14px; }
+
+QTextEdit {
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 14px;
+    color: #E7EAF3;
+    font-size: 13px;
+    selection-background-color: #2A3550;
+    selection-color: #FFFFFF;
+}
+
+QLineEdit {
+    background: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 11px;
+    padding: 8px 13px;
+    color: #E7EAF3;
+    font-size: 12px;
+    selection-background-color: #2A3550;
+}
+QLineEdit:focus {
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    background: rgba(255, 255, 255, 0.075);
+}
+
+QPushButton { border: none; }
+
+QPushButton#primary {
+    color: #06080D;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 8px 18px;
+    border-radius: 11px;
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                                stop:0 #00E5FF, stop:1 #7C5CFF);
+}
+QPushButton#primary:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                                stop:0 #4DF0FF, stop:1 #9B80FF);
+}
+QPushButton#primary:pressed {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                                stop:0 #00B8CC, stop:1 #6046D6);
+}
+QPushButton#primary:disabled {
+    background: rgba(255, 255, 255, 0.08);
+    color: #6C748A;
+}
+
+QPushButton#ghost {
+    color: #C9CEE0;
+    font-size: 12px;
+    padding: 8px 14px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+QPushButton#ghost:hover  { background: rgba(255, 255, 255, 0.12); color: #FFFFFF; }
+QPushButton#ghost:pressed{ background: rgba(255, 255, 255, 0.04); }
+
+QPushButton#close {
+    color: #9AA3B8;
+    font-size: 13px;
+    font-weight: 700;
+    background: transparent;
+    border-radius: 9px;
+    padding: 0px;
+    min-width: 26px; max-width: 26px;
+    min-height: 26px; max-height: 26px;
+}
+QPushButton#close:hover { background: rgba(255, 80, 110, 0.22); color: #FF6B8A; }
+
+QScrollBar:vertical {
+    background: transparent; width: 8px; margin: 2px 0 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 4px; min-height: 26px;
+}
+QScrollBar::handle:vertical:hover { background: rgba(255, 255, 255, 0.28); }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+"""
+
+
+class ResultWindow(QWidget):
+    re_snip = pyqtSignal()
+
+    DEFAULT_SIZE = QSize(900, 336)
+    HEADER_HEIGHT = 46
+
+    def __init__(self) -> None:
+        super().__init__(None)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMinimumSize(680, 280)
+        self.resize(self.DEFAULT_SIZE)
+        self.setStyleSheet(WINDOW_QSS)
+
+        self._pixmap: QPixmap | None = None
+        self._worker: GeminiWorker | None = None
+        self._drag_offset: QPoint | None = None
+        self._anim_group: QParallelAnimationGroup | None = None
+        self._spin_index = 0
+        self._spin_timer = QTimer(self)
+        self._spin_timer.timeout.connect(self._spin_tick)
+
+        self._build_ui()
+
+        self._grip = QSizeGrip(self)
+        self._grip.setFixedSize(16, 16)
+        self._grip.setStyleSheet("background: transparent;")
+        self._grip.raise_()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 14, 20, 18)
+        root.setSpacing(12)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        dot = QLabel("●")
+        dot.setObjectName("dot")
+        title = QLabel("Snip AI")
+        title.setObjectName("title")
+        header.addWidget(dot)
+        header.addWidget(title)
+        header.addStretch(1)
+
+        self.btn_close = QPushButton("✕")
+        self.btn_close.setObjectName("close")
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.setToolTip("Close  (Esc)")
+        self.btn_close.clicked.connect(self.hide)
+        header.addWidget(self.btn_close)
+        root.addLayout(header)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        left = QVBoxLayout()
+        left.setSpacing(9)
+        self.thumb = Thumbnail()
+        left.addWidget(self.thumb)
+
+        self.btn_copy_img = QPushButton("Copy image")
+        self.btn_copy_img.setObjectName("ghost")
+        self.btn_copy_img.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy_img.setFixedHeight(30)
+        self.btn_copy_img.clicked.connect(self._copy_image)
+        left.addWidget(self.btn_copy_img)
+        left.addStretch(1)
+        body.addLayout(left)
+
+        self.answer = QTextEdit()
+        self.answer.setReadOnly(True)
+        self.answer.setFrameShape(QFrame.Shape.NoFrame)
+        self.answer.setPlaceholderText("Drag a region, then let the AI describe it.")
+        self.answer.document().setDocumentMargin(12)
+        self.answer.viewport().setAutoFillBackground(False)
+        body.addWidget(self.answer, 1)
+
+        root.addLayout(body, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(9)
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Ask something about this snip…")
+        self.input.returnPressed.connect(self._ask_from_input)
+        footer.addWidget(self.input, 1)
+
+        self.btn_ask = QPushButton("Ask")
+        self.btn_ask.setObjectName("primary")
+        self.btn_ask.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ask.clicked.connect(self._ask_from_input)
+        footer.addWidget(self.btn_ask)
+
+        self.btn_copy_text = QPushButton("Copy answer")
+        self.btn_copy_text.setObjectName("ghost")
+        self.btn_copy_text.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy_text.clicked.connect(self._copy_answer)
+        footer.addWidget(self.btn_copy_text)
+
+        self.btn_new = QPushButton("New snip")
+        self.btn_new.setObjectName("ghost")
+        self.btn_new.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_new.clicked.connect(self._request_new_snip)
+        footer.addWidget(self.btn_new)
+        root.addLayout(footer)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(self.rect()).adjusted(0.6, 0.6, -0.6, -0.6)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 20, 20)
+
+        bg = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        bg.setColorAt(0.0, QColor(23, 25, 34, 248))
+        bg.setColorAt(0.55, QColor(18, 19, 27, 248))
+        bg.setColorAt(1.0, QColor(14, 15, 22, 248))
+        painter.fillPath(path, QBrush(bg))
+
+        sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + 90))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.fillPath(path, QBrush(sheen))
+
+        border = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border.setColorAt(0.0, QColor(0, 229, 255, 175))
+        border.setColorAt(0.45, QColor(124, 92, 255, 120))
+        border.setColorAt(1.0, QColor(255, 61, 154, 150))
+
+        painter.setPen(QPen(QBrush(border), 1.4))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._grip.move(self.width() - 20, self.height() - 20)
+        self._grip.raise_()
+
+    def mousePressEvent(self, event) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and event.position().y() <= self.HEADER_HEIGHT
+        ):
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            )
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide()
+        else:
+            super().keyPressEvent(event)
+
+    def show_snip(self, pixmap: QPixmap) -> None:
+        self._pixmap = pixmap
+        self.thumb.set_pixmap(pixmap)
+        self.answer.clear()
+        self.input.clear()
+        self.btn_ask.setEnabled(True)
+
+        self._position_on_cursor_screen()
+        self._fade_in()
+        self._ask(DEFAULT_PROMPT)
+
+    def _position_on_cursor_screen(self) -> None:
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        w = min(self.width(), max(680, area.width() - 60))
+        h = min(self.height(), max(280, area.height() - 60))
+        self.resize(w, h)
+        x = area.x() + (area.width() - w) // 2
+        y = area.y() + (area.height() - h) // 2
+        self.move(x, y)
+
+    def _fade_in(self) -> None:
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+        target = self.pos()
+        fade = QPropertyAnimation(self, b"windowOpacity", self)
+        fade.setDuration(180)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        slide = QPropertyAnimation(self, b"pos", self)
+        slide.setDuration(220)
+        slide.setStartValue(target + QPoint(0, 18))
+        slide.setEndValue(target)
+        slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        group = QParallelAnimationGroup(self)
+        group.addAnimation(fade)
+        group.addAnimation(slide)
+        group.start()
+        self._anim_group = group
+
+    def _ask_from_input(self) -> None:
+        question = self.input.text().strip() or DEFAULT_PROMPT
+        self.input.clear()
+        self._ask(question)
+
+    def _ask(self, prompt: str) -> None:
+        if self._pixmap is None or self._pixmap.isNull():
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
+
+        key = get_api_key()
+        if not key:
+            key = self._prompt_for_key()
+            if not key:
+                self.answer.setHtml(self._html_notice(
+                    "No Gemini API key found.",
+                    "Set the <b>GEMINI_API_KEY</b> environment variable, or press "
+                    "<b>Ask</b> again to enter one — it is stored in "
+                    "<code>~/.snipai/config.json</code>."
+                ))
+                return
+
+        self._start_spinner()
+        self.btn_ask.setEnabled(False)
+
+        b64 = pixmap_to_png_b64(self._pixmap)
+        self._worker = GeminiWorker(key, get_model(), prompt, b64)
+        self._worker.ok.connect(self._on_answer)
+        self._worker.err.connect(self._on_error)
+        self._worker.start()
+
+    def _prompt_for_key(self) -> str:
+        key, accepted = QInputDialog.getText(
+            self,
+            "Gemini API key",
+            "Paste your Google Gemini API key:",
+            QLineEdit.EchoMode.Password,
+        )
+        key = key.strip()
+        if accepted and key:
+            cfg = load_config()
+            cfg["api_key"] = key
+            save_config(cfg)
+            return key
+        return ""
+
+    def _start_spinner(self) -> None:
+        self.answer.clear()
+        self._spin_index = 0
+        self._spin_timer.start(360)
+        self._spin_tick()
+
+    def _spin_tick(self) -> None:
+        self.answer.setPlaceholderText("Thinking" + "." * (self._spin_index % 4))
+        self._spin_index += 1
+
+    def _stop_spinner(self) -> None:
+        self._spin_timer.stop()
+        self.answer.setPlaceholderText("")
+
+    def _on_answer(self, text: str) -> None:
+        self._stop_spinner()
+        self.btn_ask.setEnabled(True)
+        self.answer.setPlainText(text)
+
+    def _on_error(self, message: str) -> None:
+        self._stop_spinner()
+        self.btn_ask.setEnabled(True)
+        self.answer.setHtml(self._html_notice("Request failed", message))
+
+    @staticmethod
+    def _html_notice(title: str, body: str) -> str:
+        return (
+            "<div style='color:#FF6B8A; font-weight:700; font-size:13px;'>"
+            f"{title}</div>"
+            "<div style='color:#A9B1C6; font-size:12px; margin-top:8px;'>"
+            f"{body}</div>"
         )
 
-    def on_mouse_drag(event):
-        if rect_outer:
-            canvas.coords(rect_outer, start_x, start_y, event.x, event.y)
-            canvas.coords(rect_mid, start_x, start_y, event.x, event.y)
-            canvas.coords(rect_inner, start_x, start_y, event.x, event.y)
+    def _copy_image(self) -> None:
+        if self._pixmap is not None and not self._pixmap.isNull():
+            QApplication.clipboard().setPixmap(self._pixmap)
+            self._flash_button(self.btn_copy_img, "Copied ✓")
 
-    def on_mouse_up(event):
-        end_x, end_y = event.x, event.y
-        root.destroy()
+    def _copy_answer(self) -> None:
+        text = self.answer.toPlainText().strip()
+        if text:
+            QApplication.clipboard().setText(text)
+            self._flash_button(self.btn_copy_text, "Copied ✓")
 
-        x1, x2 = sorted([start_x, end_x])
-        y1, y2 = sorted([start_y, end_y])
+    def _flash_button(self, button: QPushButton, text: str) -> None:
+        original = button.text()
+        button.setText(text)
+        QTimer.singleShot(1100, lambda: button.setText(original))
 
-        if x2 - x1 > 10 and y2 - y1 > 10:
-            screenshot = ImageGrab.grab(bbox=(x1, y1, x2, y2))
-            open_chat_window(screenshot)
+    def _request_new_snip(self) -> None:
+        self.hide()
+        self.re_snip.emit()
 
-    canvas.bind("<ButtonPress-1>", on_mouse_down)
-    canvas.bind("<B1-Motion>", on_mouse_drag)
-    canvas.bind("<ButtonRelease-1>", on_mouse_up)
-    root.bind("<Escape>", lambda e: root.destroy())
-
-    root.mainloop()
-
-
-def on_shift_press(event):
-    global last_shift_time
-    now = time.time()
-    if now - last_shift_time < 0.4:
-        last_shift_time = 0
-        threading.Thread(target=open_snip_overlay, daemon=True).start()
-    else:
-        last_shift_time = now
+    def shutdown(self) -> None:
+        self._spin_timer.stop()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.quit()
+            self._worker.wait(1500)
 
 
-print("✦ Gemini Snip chal raha hai... 2 baar 'Shift' dabao! (Ctrl + C to stop)")
-keyboard.on_press_key("shift", on_shift_press)
-keyboard.wait()
+# --------------------------------------------------------------------------- #
+#  Application controller
+# --------------------------------------------------------------------------- #
+
+def make_app_icon() -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    gradient = QLinearGradient(0, 0, 64, 64)
+    gradient.setColorAt(0.0, QColor(ACCENT_A))
+    gradient.setColorAt(1.0, QColor(ACCENT_B))
+
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(6, 6, 52, 52), 15, 15)
+    painter.fillPath(path, QBrush(gradient))
+
+    pen = QPen(QColor(255, 255, 255, 235), 4)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    painter.setPen(pen)
+    painter.drawLine(32, 17, 32, 47)
+    painter.drawLine(17, 32, 47, 32)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class SnipAIApp(QObject):
+    def __init__(self, app: QApplication) -> None:
+        super().__init__()
+        self.app = app
+        self._last_trigger = 0.0
+
+        self.overlay = SnipOverlay()
+        self.overlay.snip_completed.connect(self._on_snip)
+
+        self.result = ResultWindow()
+        self.result.re_snip.connect(self.start_snip)
+
+        self.listener = HotkeyListener()
+        self.listener.triggered.connect(self.start_snip)
+        self.listener.start()
+
+        self.tray: QSystemTrayIcon | None = None
+        self._setup_tray()
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = make_app_icon()
+        self.tray = QSystemTrayIcon(icon, self)
+        self.tray.setToolTip("SnipAI — Double-Shift to snip")
+
+        menu = QMenu()
+        act_snip = QAction("Snip now  (Double Shift)", menu)
+        act_snip.triggered.connect(self.start_snip)
+        menu.addAction(act_snip)
+        menu.addSeparator()
+        act_quit = QAction("Quit", menu)
+        act_quit.triggered.connect(self.quit)
+        menu.addAction(act_quit)
+
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+        self.app.setWindowIcon(icon)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.start_snip()
+
+    def start_snip(self) -> None:
+        if self.overlay.isVisible():
+            return
+        now = time.monotonic()
+        if now - self._last_trigger < 0.30:
+            return
+        self._last_trigger = now
+
+        if self.result.isVisible():
+            self.result.hide()
+        QApplication.processEvents()
+        QTimer.singleShot(130, self.overlay.begin)
+
+    def _on_snip(self, pixmap: QPixmap) -> None:
+        if pixmap.isNull():
+            return
+        QApplication.clipboard().setPixmap(pixmap)
+        self.result.show_snip(pixmap)
+
+    def quit(self) -> None:
+        self.listener.stop()
+        self.listener.wait(800)
+        self.result.shutdown()
+        self.overlay.hide()
+        self.result.hide()
+        if self.tray is not None:
+            self.tray.hide()
+        self.app.quit()
+
+
+# --------------------------------------------------------------------------- #
+#  Entry point
+# --------------------------------------------------------------------------- #
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("SnipAI")
+    app.setApplicationDisplayName("SnipAI")
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+
+    controller = SnipAIApp(app)
+    app.aboutToQuit.connect(controller.listener.stop)
+
+    print("[SnipAI] running — press Shift twice to snip, or double-click the tray icon.")
+
+    try:
+        return app.exec()
+    finally:
+        controller.listener.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
