@@ -24,7 +24,7 @@ from pathlib import Path
 from PyQt6.QtCore import (
     QByteArray, QBuffer, QEasingCurve, QEvent, QIODevice, QLockFile, QObject,
     QParallelAnimationGroup, QPoint, QPointF, QPropertyAnimation, QRect, QRectF,
-    QSize, QThread, QTimer, Qt, pyqtSignal,
+    QSize, QThread, QTimer,QUrl, Qt, pyqtSignal,
 )
 from PyQt6.QtGui import (
     QAction, QBrush, QColor, QConicalGradient, QCursor, QFont, QFontMetrics,
@@ -34,7 +34,7 @@ from PyQt6.QtGui import (
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
-    QPushButton, QSizeGrip, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget,
+    QPushButton, QSizeGrip, QSystemTrayIcon, QTextEdit,QTextBrowser, QVBoxLayout, QWidget,
 )
 
 # --------------------------------------------------------------------------- #
@@ -106,36 +106,76 @@ def get_model() -> str:
 #  Markdown -> Clean HTML (for in-session multi-turn chat thread)
 # --------------------------------------------------------------------------- #
 
-def md_to_html(text: str) -> str:
-    """Lightweight markdown-to-HTML converter for QTextEdit thread bubbles."""
+# Exact Gemini-style minimalist SVG icons (light gray #C4C7C5, transparent bg)
+ICON_DOWNLOAD_URI = (
+    "data:image/svg+xml;base64,"
+    + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        b'fill="none" stroke="#C4C7C5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        b'<circle cx="12" cy="12" r="9.5"/>'
+        b'<path d="M12 7.5v8"/>'
+        b'<path d="M8.8 12.3L12 15.5l3.2-3.2"/>'
+        b'</svg>'
+    ).decode("ascii")
+)
+
+ICON_COPY_URI = (
+    "data:image/svg+xml;base64,"
+    + base64.b64encode(
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" '
+        b'fill="none" stroke="#C4C7C5" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'
+        b'<rect x="9" y="9" width="11" height="11" rx="2.5"/>'
+        b'<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'
+        b'</svg>'
+    ).decode("ascii")
+)
+
+
+def md_to_html(text: str, blocks_out: list[tuple[str, str]] | None = None) -> str:
+    """Converts markdown to HTML with Gemini-style cards and crisp SVG Download/Copy icons."""
     code_blocks: list[str] = []
 
     def _stash_code(match: re.Match) -> str:
-        code = html.escape(match.group(2).rstrip("\n"))
-        idx = len(code_blocks)
-        code_blocks.append(
-            "<pre style='background-color:#0B0C0E; color:#E3E3E3; "
-            "font-family:\"Cascadia Code\",\"Consolas\",monospace; "
-            "font-size:12px; padding:8px; margin:6px 0;'>"
-            f"<code>{code}</code></pre>"
+        raw_lang = match.group(1).strip()
+        lang_label = raw_lang.capitalize() if raw_lang else "Plaintext"
+        raw_code = match.group(2).rstrip("\n")
+        esc_code = html.escape(raw_code)
+
+        idx = len(blocks_out) if blocks_out is not None else len(code_blocks)
+        if blocks_out is not None:
+            blocks_out.append((raw_lang.lower(), raw_code))
+
+        card = (
+            "<table width='100%' cellspacing='0' cellpadding='0' "
+            "style='background-color:#0B0C0E; border:1px solid #2A2B2E; margin:8px 0;'>"
+            "<tr style='background-color:#16171A;'>"
+            f"<td style='padding:6px 12px; color:#9AA0A6; font-size:11px; font-weight:600; vertical-align:middle;'>{html.escape(lang_label)}</td>"
+            "<td align='right' style='padding:6px 12px; vertical-align:middle;'>"
+            f"<a href='snipai://dl/{idx}' style='text-decoration:none;'>"
+            f"<img src='{ICON_DOWNLOAD_URI}' width='16' height='16' style='vertical-align:middle;'></a>"
+            "&nbsp;&nbsp;&nbsp;"
+            f"<a href='snipai://copy/{idx}' style='text-decoration:none;'>"
+            f"<img src='{ICON_COPY_URI}' width='16' height='16' style='vertical-align:middle;'></a>"
+            "</td></tr>"
+            "<tr><td colspan='2' style='padding:10px 12px; color:#E3E3E3; "
+            "font-family:\"Cascadia Code\",\"Consolas\",monospace; font-size:12px;'>"
+            f"<pre style='margin:0;'>{esc_code}</pre></td></tr></table>"
         )
-        return f"@@CODEBLOCK_{idx}@@"
+        code_blocks.append(card)
+        return f"@@CODEBLOCK_{len(code_blocks) - 1}@@"
 
     s = re.sub(r"```([a-zA-Z0-9_+#-]*)\n?(.*?)```", _stash_code, text, flags=re.DOTALL)
     s = html.escape(s)
 
-    # Inline code
     s = re.sub(
         r"`([^`\n]+)`",
         r"<code style='background-color:#1E1F20; color:#A8C7FA; "
         r"font-family:\"Cascadia Code\",\"Consolas\",monospace; font-size:12px;'>\1</code>",
         s,
     )
-    # Bold & Italic
     s = re.sub(r"\*\*([^*]+)\*\*", r"<b style='color:#FFFFFF;'>\1</b>", s)
     s = re.sub(r"\*([^*\n]+)\*", r"<i>\1</i>", s)
 
-    # Headings & bullets
     lines = []
     for line in s.splitlines():
         if line.startswith("### "):
@@ -1016,6 +1056,7 @@ class ResultWindow(QWidget):
         self._last_answer_md: str = ""
         self._last_code: str = ""
         self._last_code_lang: str = ""
+        self._card_blocks: list[tuple[str, str]] = []
 
         self._spin_timer = QTimer(self)
         self._spin_timer.timeout.connect(self._spin_tick)
@@ -1091,7 +1132,10 @@ class ResultWindow(QWidget):
         right = QVBoxLayout()
         right.setSpacing(6)
 
-        self.answer = QTextEdit()
+        self.answer = QTextBrowser()
+        self.answer.setOpenLinks(False)
+        self.answer.setOpenExternalLinks(False)
+        self.answer.anchorClicked.connect(self._on_card_action)
         self.answer.setReadOnly(True)
         self.answer.setFrameShape(QFrame.Shape.NoFrame)
         self.answer.setPlaceholderText("Analyzing snip…")
@@ -1193,6 +1237,7 @@ class ResultWindow(QWidget):
     # -- Thread Rendering -------------------------------------------------- #
 
     def _render_thread(self, status_line: str = "") -> None:
+        self._card_blocks = []
         blocks: list[str] = []
         for i, (role, content) in enumerate(self._thread):
             if role == "user":
@@ -1206,7 +1251,7 @@ class ResultWindow(QWidget):
                 if i > 0 and self._thread[i - 1][0] == "assistant":
                     blocks.append("<hr style='color:#2A2B2E;'>")
                 blocks.append(
-                    f"<div style='color:#E3E3E3; font-size:13px; margin:2px 0 6px 0;'>{md_to_html(content)}</div>"
+                    f"<div style='color:#E3E3E3; font-size:13px; margin:2px 0 6px 0;'>{md_to_html(content, self._card_blocks)}</div>"
                 )
         if status_line:
             blocks.append(
@@ -1215,6 +1260,30 @@ class ResultWindow(QWidget):
         self.answer.setHtml("".join(blocks))
         sb = self.answer.verticalScrollBar()
         sb.setValue(sb.maximum())
+
+    def _on_card_action(self, url: QUrl) -> None:
+        if url.scheme() != "snipai":
+            return
+        action = url.host()
+        try:
+            idx = int(url.path().lstrip("/"))
+            lang, content = self._card_blocks[idx]
+        except Exception:
+            return
+
+        if action == "copy":
+            QApplication.clipboard().setText(content)
+            self._flash_button(self.btn_copy_text, "Copied")
+        elif action == "dl":
+            ext_map = {
+                "python": "py", "py": "py", "cpp": "cpp", "c++": "cpp",
+                "c": "c", "java": "java", "javascript": "js", "js": "js",
+                "html": "html", "css": "css", "json": "json", "sql": "sql",
+            }
+            ext = ext_map.get(lang, "txt")
+            path, _ = QFileDialog.getSaveFileName(self, "Save snippet", f"snippet.{ext}", f"*.{ext};;All Files (*)")
+            if path:
+                Path(path).write_text(content, encoding="utf-8")
 
     # -- Public API -------------------------------------------------------- #
 
