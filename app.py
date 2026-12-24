@@ -11,6 +11,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+# --- Add this import at top with existing imports ---
+import re
+from PyQt6.QtWidgets import QFileDialog
 import subprocess
 import sys
 import tempfile
@@ -604,6 +607,43 @@ class Thumbnail(QWidget):
 #  Gemini-Style Pill Input Bar
 # --------------------------------------------------------------------------- #
 
+class SendButton(QPushButton):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(32, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Send (Enter)")
+        self._hovered = False
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        bg = QColor("#3C4043") if not self.isEnabled() else (QColor("#FFFFFF") if self._hovered else QColor("#E3E3E3"))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(QRectF(0, 0, self.width(), self.height()))
+
+        # Crisp Gemini-style paper-plane / upward send vector arrow
+        fg = QColor("#70757A") if not self.isEnabled() else QColor("#131314")
+        pen = QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        p.drawLine(QPointF(cx, cy + 6.0), QPointF(cx, cy - 6.0))
+        p.drawLine(QPointF(cx - 5.0, cy - 1.0), QPointF(cx, cy - 6.0))
+        p.drawLine(QPointF(cx + 5.0, cy - 1.0), QPointF(cx, cy - 6.0))
+        p.end()
+
+
 class PillInput(QFrame):
     submitted = pyqtSignal(str)
 
@@ -623,11 +663,7 @@ class PillInput(QFrame):
         self.line.installEventFilter(self)
         layout.addWidget(self.line, 1)
 
-        self.send = QPushButton("↑")
-        self.send.setObjectName("sendBtn")
-        self.send.setFixedSize(32, 32)
-        self.send.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.send.setToolTip("Send (Enter)")
+        self.send = SendButton()
         self.send.clicked.connect(self._submit)
         layout.addWidget(self.send)
 
